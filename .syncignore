@@ -1,0 +1,69 @@
+# Kali-Sync Ignore File
+# Files and patterns listed here will NOT be synced
+# Uses glob-style patterns similar to .gitignore
+
+# SSH Keys and Credentials
+.ssh/id_*
+.ssh/id_rsa*
+.ssh/id_ed25519*
+.ssh/known_hosts
+.ssh/authorized_keys
+
+# GPG Keys
+.gnupg/
+
+# Password Stores
+.password-store/
+.pass/
+
+# Environment Files with Secrets
+.env
+.env.local
+.env.production
+*.env
+
+# Credential Files
+.netrc
+.npmrc
+.pypirc
+.docker/config.json
+
+# Browser Data (too large/sensitive)
+.mozilla/
+.config/google-chrome/
+.config/chromium/
+
+# Database Files
+*.db
+*.sqlite
+*.sqlite3
+
+# Log Files
+*.log
+
+# Temporary Files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# API Keys and Tokens
+**/secrets/
+**/credentials/
+**/*token*
+**/*secret*
+**/*password*
+**/*credential*
+**/*apikey*
+
+# Wallet Files
+*.wallet
+*.keystore
+
+# History Files with Sensitive Data
+.bash_history
+.zsh_history
+.python_history
+.mysql_history
+.psql_history
