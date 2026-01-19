@@ -2,27 +2,18 @@
 """
 Kali Linux System Configuration Sync Tool
 ==========================================
-Sync system configurations across multiple devices using JSONBin.io API.
+Interactive CLI for syncing system configurations across devices.
 
-Usage:
-    python kali-sync.py --save              # Save current config to JSONBin
-    python kali-sync.py --restore           # Restore config from JSONBin
-    python kali-sync.py --dry-run           # Show what would be synced
-    python kali-sync.py --list              # List what's currently stored
-    python kali-sync.py --diff              # Show what changed since last sync
-    python kali-sync.py --rollback          # Rollback to previous sync state
+Just run: python kali-sync.py
 
 Author: kali-sync
-Version: 1.0.0
-Repository: https://github.com/your-repo/restory
+Version: 2.0.0
 """
 
-import argparse
 import base64
 import gzip
 import hashlib
 import json
-import logging
 import os
 import shutil
 import subprocess
@@ -30,7 +21,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 # ============================================================================
 # Auto-install dependencies
@@ -48,20 +39,23 @@ def install_dependencies():
             missing.append(package)
     
     if missing:
-        print(f"Installing missing packages: {', '.join(missing)}")
+        print(f"📦 Installing: {', '.join(missing)}")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q"] + missing)
+        print("✓ Dependencies installed!\n")
 
 install_dependencies()
 
 import requests
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
-from rich.prompt import Confirm, Prompt
+from rich.prompt import Prompt, Confirm, IntPrompt
 from rich.table import Table
 from rich.tree import Tree
-from rich import print as rprint
+from rich.text import Text
+from rich.align import Align
+from rich.style import Style
+from rich.rule import Rule
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -72,80 +66,48 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 JSONBIN_API_URL = "https://api.jsonbin.io/v3/b"
 APP_NAME = "kali-sync"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 CONFIG_DIR = Path.home() / ".config" / APP_NAME
 BACKUP_DIR = CONFIG_DIR / "backups"
 SYNCIGNORE_FILE = Path.home() / ".syncignore"
+SESSION_FILE = CONFIG_DIR / "session.json"
 
 # Encryption constants
 CRYPTO_SALT = b"kali-sync-v1-salt-2024"
 CRYPTO_ITERATIONS = 480000
 
 # ============================================================================
-# ENCRYPTED API KEY - Decrypted at runtime with password
+# ENCRYPTED API KEY - For owner access (decrypt with password)
 # ============================================================================
-# To update this key, run: python kali-sync.py --encrypt-key
 ENCRYPTED_API_KEY = "Z0FBQUFBQnBiZy1leEx5Qy04ZV9lMTRIb3NnRTNwLUlfMmpqWG1HOEpTWUdOUjl2NWFDMGoySFpNdjVDbS1XR3UzOHJwSFN3R0x5TnJqWXJMX3VfZHNzUmxONFRHeFBlVmttNmwxVFhHTHNNTENKc3kwZG1fLW9Yem9Db2tVaDF2WnRJdjlpMXM1NGQ="
 
 # Default dotfiles to sync
 DEFAULT_DOTFILES = [
-    ".bashrc",
-    ".zshrc",
-    ".vimrc",
-    ".profile",
-    ".bash_aliases",
-    ".bash_profile",
-    ".gitconfig",
-    ".tmux.conf",
-    ".nanorc",
-    ".screenrc",
+    ".bashrc", ".zshrc", ".vimrc", ".profile", ".bash_aliases",
+    ".bash_profile", ".gitconfig", ".tmux.conf", ".nanorc", ".screenrc",
 ]
 
 # Default config directories to sync
 DEFAULT_CONFIG_DIRS = [
-    "nvim",
-    "tmux",
-    "htop",
-    "neofetch",
-    "fish",
-    "terminator",
-    "alacritty",
-    "kitty",
+    "nvim", "tmux", "htop", "neofetch", "fish", "terminator", "alacritty", "kitty",
 ]
 
-# Sensitive files/patterns to NEVER sync
+# Sensitive files to NEVER sync
 SENSITIVE_PATTERNS = [
-    ".ssh/id_*",
-    ".ssh/known_hosts",
-    ".gnupg/",
-    ".password-store/",
-    "**/secrets*",
-    "**/*password*",
-    "**/*token*",
-    "**/*credential*",
-    ".env",
-    ".netrc",
-    ".npmrc",
-    ".pypirc",
+    ".ssh/id_*", ".ssh/known_hosts", ".gnupg/", ".password-store/",
+    "**/secrets*", "**/*password*", "**/*token*", "**/*credential*",
+    ".env", ".netrc", ".npmrc", ".pypirc",
 ]
 
 # ============================================================================
-# Logging Setup
+# Rich Console
 # ============================================================================
 
 console = Console()
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(message)s",
-    datefmt="[%X]",
-    handlers=[RichHandler(console=console, rich_tracebacks=True)]
-)
-logger = logging.getLogger(APP_NAME)
-
 
 # ============================================================================
-# Encryption/Decryption Functions
+# Encryption Functions
 # ============================================================================
 
 def derive_key(password: str) -> bytes:
@@ -156,16 +118,7 @@ def derive_key(password: str) -> bytes:
         salt=CRYPTO_SALT,
         iterations=CRYPTO_ITERATIONS,
     )
-    key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
-    return key
-
-
-def encrypt_api_key(api_key: str, password: str) -> str:
-    """Encrypt an API key using password-based encryption."""
-    key = derive_key(password)
-    fernet = Fernet(key)
-    encrypted = fernet.encrypt(api_key.encode())
-    return base64.urlsafe_b64encode(encrypted).decode()
+    return base64.urlsafe_b64encode(kdf.derive(password.encode()))
 
 
 def decrypt_api_key(password: str) -> str:
@@ -176,30 +129,39 @@ def decrypt_api_key(password: str) -> str:
         raw_encrypted = base64.urlsafe_b64decode(ENCRYPTED_API_KEY.encode())
         decrypted = fernet.decrypt(raw_encrypted)
         return decrypted.decode()
-    except Exception as e:
-        raise ValueError("Decryption failed: Invalid password or corrupted data") from e
+    except Exception:
+        raise ValueError("Invalid password")
 
 
-def get_api_key(password: str = None) -> str:
-    """Get the API key, either from env var or by decrypting the stored key."""
-    # First check environment variable
-    api_key = os.environ.get("JSONBIN_API_KEY")
-    if api_key:
-        return api_key
-    
-    # Decrypt from stored encrypted key
-    if password is None:
-        console.print("[bold cyan]🔐 API Key Required[/]")
-        password = Prompt.ask("Enter decryption password", password=True)
-    
-    try:
-        api_key = decrypt_api_key(password)
-        console.print("[green]✓ API key decrypted successfully[/]\n")
-        return api_key
-    except ValueError as e:
-        console.print(f"[bold red]Error:[/] {e}")
-        console.print("\n[yellow]Wrong password or corrupted encrypted key.[/]")
-        sys.exit(1)
+def encrypt_api_key(api_key: str, password: str) -> str:
+    """Encrypt an API key."""
+    key = derive_key(password)
+    fernet = Fernet(key)
+    encrypted = fernet.encrypt(api_key.encode())
+    return base64.urlsafe_b64encode(encrypted).decode()
+
+
+# ============================================================================
+# Session Management
+# ============================================================================
+
+def save_session(api_key: str, is_owner: bool = False):
+    """Save session to file (for current session only, not persisted long-term)."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    # We don't persist API keys for security, just remember for this session
+    session = {
+        "logged_in": True,
+        "is_owner": is_owner,
+        "timestamp": datetime.now().isoformat()
+    }
+    with open(SESSION_FILE, "w") as f:
+        json.dump(session, f)
+
+
+def clear_session():
+    """Clear the session file."""
+    if SESSION_FILE.exists():
+        SESSION_FILE.unlink()
 
 
 # ============================================================================
@@ -280,50 +242,34 @@ class JSONBinClient:
         }
     
     def create_bin(self, data: dict, name: str = "kali-sync-config") -> Optional[str]:
-        """Create a new bin with the given data. Returns bin ID."""
+        """Create a new bin. Returns bin ID."""
         try:
             headers = {**self.headers, "X-Bin-Name": name}
-            response = requests.post(
-                JSONBIN_API_URL,
-                json=data,
-                headers=headers,
-                timeout=60
-            )
+            response = requests.post(JSONBIN_API_URL, json=data, headers=headers, timeout=60)
             response.raise_for_status()
-            result = response.json()
-            return result.get("metadata", {}).get("id")
+            return response.json().get("metadata", {}).get("id")
         except requests.RequestException as e:
-            logger.error(f"Failed to create bin: {e}")
+            console.print(f"[red]API Error:[/] {e}")
             return None
     
     def update_bin(self, bin_id: str, data: dict) -> bool:
-        """Update an existing bin with new data."""
+        """Update an existing bin."""
         try:
-            response = requests.put(
-                f"{JSONBIN_API_URL}/{bin_id}",
-                json=data,
-                headers=self.headers,
-                timeout=60
-            )
+            response = requests.put(f"{JSONBIN_API_URL}/{bin_id}", json=data, headers=self.headers, timeout=60)
             response.raise_for_status()
             return True
         except requests.RequestException as e:
-            logger.error(f"Failed to update bin: {e}")
+            console.print(f"[red]API Error:[/] {e}")
             return False
     
     def get_bin(self, bin_id: str) -> Optional[dict]:
         """Get data from a bin."""
         try:
-            response = requests.get(
-                f"{JSONBIN_API_URL}/{bin_id}/latest",
-                headers=self.headers,
-                timeout=60
-            )
+            response = requests.get(f"{JSONBIN_API_URL}/{bin_id}/latest", headers=self.headers, timeout=60)
             response.raise_for_status()
-            result = response.json()
-            return result.get("record")
+            return response.json().get("record")
         except requests.RequestException as e:
-            logger.error(f"Failed to get bin: {e}")
+            console.print(f"[red]API Error:[/] {e}")
             return None
 
 
@@ -339,7 +285,6 @@ class SyncIgnore:
         self._load_syncignore()
     
     def _load_syncignore(self):
-        """Load patterns from .syncignore file."""
         if SYNCIGNORE_FILE.exists():
             with open(SYNCIGNORE_FILE, "r") as f:
                 for line in f:
@@ -348,13 +293,10 @@ class SyncIgnore:
                         self.patterns.append(line)
     
     def should_ignore(self, path: Path) -> bool:
-        """Check if a path should be ignored."""
         import fnmatch
         path_str = str(path)
         for pattern in self.patterns:
-            if fnmatch.fnmatch(path_str, pattern):
-                return True
-            if fnmatch.fnmatch(path.name, pattern):
+            if fnmatch.fnmatch(path_str, pattern) or fnmatch.fnmatch(path.name, pattern):
                 return True
         return False
 
@@ -369,11 +311,10 @@ class ProfileManager:
     def __init__(self):
         self.profiles_file = CONFIG_DIR / "profiles.json"
         self.profiles: dict[str, SyncProfile] = {}
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self._load_profiles()
     
     def _load_profiles(self):
-        """Load profiles from file."""
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         if self.profiles_file.exists():
             with open(self.profiles_file, "r") as f:
                 data = json.load(f)
@@ -386,40 +327,26 @@ class ProfileManager:
                     )
     
     def _save_profiles(self):
-        """Save profiles to file."""
-        data = {}
-        for name, profile in self.profiles.items():
-            data[name] = {
-                "bin_id": profile.bin_id,
-                "created_at": profile.created_at,
-                "last_sync": profile.last_sync
-            }
+        data = {name: {"bin_id": p.bin_id, "created_at": p.created_at, "last_sync": p.last_sync}
+                for name, p in self.profiles.items()}
         with open(self.profiles_file, "w") as f:
             json.dump(data, f, indent=2)
     
     def get_profile(self, name: str) -> Optional[SyncProfile]:
-        """Get a profile by name."""
         return self.profiles.get(name)
     
     def create_profile(self, name: str, bin_id: str) -> SyncProfile:
-        """Create a new profile."""
-        profile = SyncProfile(
-            name=name,
-            bin_id=bin_id,
-            created_at=datetime.now().isoformat()
-        )
+        profile = SyncProfile(name=name, bin_id=bin_id, created_at=datetime.now().isoformat())
         self.profiles[name] = profile
         self._save_profiles()
         return profile
     
     def update_last_sync(self, name: str):
-        """Update the last sync timestamp for a profile."""
         if name in self.profiles:
             self.profiles[name].last_sync = datetime.now().isoformat()
             self._save_profiles()
     
     def list_profiles(self) -> list[SyncProfile]:
-        """List all profiles."""
         return list(self.profiles.values())
 
 
@@ -428,7 +355,6 @@ class ProfileManager:
 # ============================================================================
 
 def get_hostname() -> str:
-    """Get the system hostname."""
     try:
         return subprocess.check_output(["hostname"], text=True).strip()
     except subprocess.SubprocessError:
@@ -436,87 +362,58 @@ def get_hostname() -> str:
 
 
 def get_installed_packages() -> dict:
-    """Get list of installed packages."""
     packages = {"apt": [], "dpkg_manual": []}
-    
     try:
-        # Get apt installed packages
-        result = subprocess.run(
-            ["apt-mark", "showmanual"],
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
+        result = subprocess.run(["apt-mark", "showmanual"], capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
-            packages["apt"] = result.stdout.strip().split("\n")
+            packages["apt"] = [p for p in result.stdout.strip().split("\n") if p]
     except (subprocess.SubprocessError, FileNotFoundError):
-        logger.warning("Could not get apt packages list")
-    
+        pass
     return packages
 
 
 def get_pip_packages() -> list[str]:
-    """Get list of pip installed packages."""
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "freeze"],
-            capture_output=True,
-            text=True,
-            timeout=60
-        )
+        result = subprocess.run([sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
-            return result.stdout.strip().split("\n")
+            return [p for p in result.stdout.strip().split("\n") if p]
     except subprocess.SubprocessError:
-        logger.warning("Could not get pip packages list")
+        pass
     return []
 
 
 def get_git_config() -> dict:
-    """Get git global configuration."""
     config = {}
     try:
-        result = subprocess.run(
-            ["git", "config", "--global", "--list"],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
+        result = subprocess.run(["git", "config", "--global", "--list"], capture_output=True, text=True, timeout=30)
         if result.returncode == 0:
             for line in result.stdout.strip().split("\n"):
                 if "=" in line:
                     key, value = line.split("=", 1)
                     config[key] = value
     except (subprocess.SubprocessError, FileNotFoundError):
-        logger.warning("Could not get git config")
+        pass
     return config
 
 
 def get_aliases() -> list[str]:
-    """Extract aliases from shell config files."""
     aliases = []
-    alias_files = [".bashrc", ".zshrc", ".bash_aliases"]
-    
-    for alias_file in alias_files:
+    for alias_file in [".bashrc", ".zshrc", ".bash_aliases"]:
         filepath = Path.home() / alias_file
         if filepath.exists():
             try:
                 with open(filepath, "r") as f:
                     for line in f:
-                        line = line.strip()
-                        if line.startswith("alias "):
-                            aliases.append(line)
+                        if line.strip().startswith("alias "):
+                            aliases.append(line.strip())
             except IOError:
-                continue
-    
+                pass
     return list(set(aliases))
 
 
 def get_env_vars() -> dict:
-    """Get custom environment variables from shell configs."""
     env_vars = {}
-    env_files = [".bashrc", ".zshrc", ".profile", ".bash_profile"]
-    
-    for env_file in env_files:
+    for env_file in [".bashrc", ".zshrc", ".profile", ".bash_profile"]:
         filepath = Path.home() / env_file
         if filepath.exists():
             try:
@@ -524,105 +421,75 @@ def get_env_vars() -> dict:
                     for line in f:
                         line = line.strip()
                         if line.startswith("export ") and "=" in line:
-                            # Parse export VAR=value
-                            var_part = line[7:]  # Remove "export "
+                            var_part = line[7:]
                             if "=" in var_part:
                                 key, value = var_part.split("=", 1)
-                                # Skip sensitive vars
                                 if not any(s in key.lower() for s in ["password", "secret", "token", "key", "credential"]):
                                     env_vars[key] = value
             except IOError:
-                continue
-    
+                pass
     return env_vars
 
 
 def compress_content(content: str) -> str:
-    """Compress content using gzip and encode as base64."""
     compressed = gzip.compress(content.encode("utf-8"))
     return base64.b64encode(compressed).decode("ascii")
 
 
 def decompress_content(compressed: str) -> str:
-    """Decompress base64-encoded gzip content."""
     raw = base64.b64decode(compressed.encode("ascii"))
     return gzip.decompress(raw).decode("utf-8")
 
 
 def calculate_checksum(data: dict) -> str:
-    """Calculate MD5 checksum of data."""
-    json_str = json.dumps(data, sort_keys=True)
-    return hashlib.md5(json_str.encode()).hexdigest()
+    return hashlib.md5(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 # ============================================================================
-# Sync Operations
+# Main Sync Manager
 # ============================================================================
 
 class KaliSync:
     """Main sync manager class."""
     
-    def __init__(self, profile: str = "default", password: str = None):
+    def __init__(self, api_key: str, profile: str = "default"):
         self.profile_name = profile
-        self.api_key = get_api_key(password)
-        
-        self.client = JSONBinClient(self.api_key)
+        self.api_key = api_key
+        self.client = JSONBinClient(api_key)
         self.profile_manager = ProfileManager()
         self.sync_ignore = SyncIgnore()
         
-        # Ensure directories exist
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     
     def collect_dotfiles(self) -> dict[str, str]:
-        """Collect dotfile contents."""
         dotfiles = {}
         home = Path.home()
         
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                      BarColumn(), TaskProgressColumn(), console=console) as progress:
             task = progress.add_task("Collecting dotfiles...", total=len(DEFAULT_DOTFILES))
             
             for dotfile in DEFAULT_DOTFILES:
                 filepath = home / dotfile
-                if filepath.exists() and filepath.is_file():
-                    if not self.sync_ignore.should_ignore(filepath):
-                        try:
-                            content = filepath.read_text()
-                            # Compress if larger than 1KB
-                            if len(content) > 1024:
-                                dotfiles[dotfile] = {
-                                    "compressed": True,
-                                    "content": compress_content(content)
-                                }
-                            else:
-                                dotfiles[dotfile] = {
-                                    "compressed": False,
-                                    "content": content
-                                }
-                        except IOError as e:
-                            logger.warning(f"Could not read {dotfile}: {e}")
+                if filepath.exists() and filepath.is_file() and not self.sync_ignore.should_ignore(filepath):
+                    try:
+                        content = filepath.read_text()
+                        dotfiles[dotfile] = {
+                            "compressed": len(content) > 1024,
+                            "content": compress_content(content) if len(content) > 1024 else content
+                        }
+                    except IOError:
+                        pass
                 progress.update(task, advance=1)
-        
         return dotfiles
     
     def collect_config_dirs(self) -> dict[str, dict]:
-        """Collect config directory contents."""
         config_dirs = {}
         config_base = Path.home() / ".config"
         
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                      BarColumn(), TaskProgressColumn(), console=console) as progress:
             task = progress.add_task("Collecting config dirs...", total=len(DEFAULT_CONFIG_DIRS))
             
             for config_dir in DEFAULT_CONFIG_DIRS:
@@ -631,65 +498,41 @@ class KaliSync:
                     config_dirs[config_dir] = {}
                     try:
                         for file_path in dir_path.rglob("*"):
-                            if file_path.is_file():
-                                if self.sync_ignore.should_ignore(file_path):
-                                    continue
+                            if file_path.is_file() and not self.sync_ignore.should_ignore(file_path):
                                 rel_path = str(file_path.relative_to(dir_path))
                                 try:
                                     content = file_path.read_text()
-                                    if len(content) > 1024:
-                                        config_dirs[config_dir][rel_path] = {
-                                            "compressed": True,
-                                            "content": compress_content(content)
-                                        }
-                                    else:
-                                        config_dirs[config_dir][rel_path] = {
-                                            "compressed": False,
-                                            "content": content
-                                        }
+                                    config_dirs[config_dir][rel_path] = {
+                                        "compressed": len(content) > 1024,
+                                        "content": compress_content(content) if len(content) > 1024 else content
+                                    }
                                 except (IOError, UnicodeDecodeError):
-                                    continue
+                                    pass
                     except PermissionError:
-                        logger.warning(f"Permission denied for {config_dir}")
+                        pass
                 progress.update(task, advance=1)
-        
         return config_dirs
     
     def collect_all_data(self) -> SyncData:
-        """Collect all system data for syncing."""
-        console.print(Panel("[bold cyan]Collecting System Configuration[/]", expand=False))
+        console.print(Panel("[bold cyan]📦 Collecting System Configuration[/]", expand=False))
         
-        # Collect all data
-        packages = get_installed_packages()
-        dotfiles = self.collect_dotfiles()
-        config_dirs = self.collect_config_dirs()
-        aliases = get_aliases()
-        env_vars = get_env_vars()
-        pip_packages = get_pip_packages()
-        git_config = get_git_config()
-        
-        # Create sync data object
         data = SyncData(
             profile=self.profile_name,
             timestamp=datetime.now().isoformat(),
             hostname=get_hostname(),
             checksum="",
-            packages=packages,
-            dotfiles=dotfiles,
-            config_dirs=config_dirs,
-            aliases=aliases,
-            env_vars=env_vars,
-            pip_packages=pip_packages,
-            git_config=git_config,
+            packages=get_installed_packages(),
+            dotfiles=self.collect_dotfiles(),
+            config_dirs=self.collect_config_dirs(),
+            aliases=get_aliases(),
+            env_vars=get_env_vars(),
+            pip_packages=get_pip_packages(),
+            git_config=get_git_config(),
         )
-        
-        # Calculate checksum
         data.checksum = calculate_checksum(data.to_dict())
-        
         return data
     
     def save(self, dry_run: bool = False) -> bool:
-        """Save current configuration to JSONBin."""
         sync_data = self.collect_all_data()
         
         if dry_run:
@@ -698,54 +541,38 @@ class KaliSync:
         
         profile = self.profile_manager.get_profile(self.profile_name)
         
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as progress:
             task = progress.add_task("Uploading to JSONBin...", total=None)
             
             if profile and profile.bin_id:
-                # Update existing bin
                 success = self.client.update_bin(profile.bin_id, sync_data.to_dict())
-                if success:
-                    self.profile_manager.update_last_sync(self.profile_name)
-                    progress.update(task, description="[green]Upload complete!")
             else:
-                # Create new bin
                 bin_id = self.client.create_bin(sync_data.to_dict(), f"kali-sync-{self.profile_name}")
                 if bin_id:
                     self.profile_manager.create_profile(self.profile_name, bin_id)
-                    self.profile_manager.update_last_sync(self.profile_name)
-                    progress.update(task, description="[green]Upload complete!")
                     success = True
                 else:
                     success = False
+            
+            if success:
+                self.profile_manager.update_last_sync(self.profile_name)
+                progress.update(task, description="[green]Upload complete!")
         
         if success:
             self._show_sync_summary(sync_data, "Saved")
-            console.print("[bold green]✓ Configuration saved successfully![/]")
-            return True
+            console.print("\n[bold green]✓ Configuration saved successfully![/]")
         else:
-            console.print("[bold red]✗ Failed to save configuration[/]")
-            return False
+            console.print("\n[bold red]✗ Failed to save configuration[/]")
+        return success
     
     def restore(self, dry_run: bool = False) -> bool:
-        """Restore configuration from JSONBin."""
         profile = self.profile_manager.get_profile(self.profile_name)
         
         if not profile or not profile.bin_id:
-            console.print(f"[bold red]Error:[/] No saved configuration found for profile '{self.profile_name}'")
-            console.print("\n[yellow]Available profiles:[/]")
-            for p in self.profile_manager.list_profiles():
-                console.print(f"  • {p.name}")
+            console.print(f"[bold red]Error:[/] No saved config for profile '{self.profile_name}'")
             return False
         
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as progress:
             task = progress.add_task("Downloading from JSONBin...", total=None)
             data = self.client.get_bin(profile.bin_id)
             progress.update(task, description="[green]Download complete!")
@@ -760,27 +587,19 @@ class KaliSync:
             self._show_sync_summary(sync_data, "Would be restored")
             return True
         
-        # Confirm before applying
         if not Confirm.ask("\n[yellow]Apply these changes?[/]"):
             console.print("[dim]Restore cancelled[/]")
             return False
         
-        # Create backup before applying
         self._create_backup()
-        
-        # Apply changes
         self._apply_dotfiles(sync_data.dotfiles)
         self._apply_config_dirs(sync_data.config_dirs)
         self._apply_git_config(sync_data.git_config)
         
         console.print("\n[bold green]✓ Configuration restored successfully![/]")
-        console.print("[dim]Note: Package installation requires manual intervention for safety.[/]")
-        console.print("[dim]Run with --list to see packages to install.[/]")
-        
         return True
     
     def _create_backup(self):
-        """Create a backup of current config before restore."""
         backup_name = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         backup_path = BACKUP_DIR / backup_name
         backup_path.mkdir(parents=True, exist_ok=True)
@@ -794,38 +613,25 @@ class KaliSync:
         console.print(f"[dim]Backup created: {backup_path}[/]")
     
     def _apply_dotfiles(self, dotfiles: dict):
-        """Apply dotfiles to home directory."""
         home = Path.home()
-        
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            TaskProgressColumn(),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+                      BarColumn(), TaskProgressColumn(), console=console) as progress:
             task = progress.add_task("Applying dotfiles...", total=len(dotfiles))
-            
             for name, data in dotfiles.items():
-                filepath = home / name
                 try:
                     content = data.get("content", "")
                     if data.get("compressed"):
                         content = decompress_content(content)
-                    filepath.write_text(content)
-                    logger.info(f"Applied {name}")
-                except IOError as e:
-                    logger.error(f"Failed to apply {name}: {e}")
+                    (home / name).write_text(content)
+                except IOError:
+                    pass
                 progress.update(task, advance=1)
     
     def _apply_config_dirs(self, config_dirs: dict):
-        """Apply config directories."""
         config_base = Path.home() / ".config"
-        
         for dir_name, files in config_dirs.items():
             dir_path = config_base / dir_name
             dir_path.mkdir(parents=True, exist_ok=True)
-            
             for rel_path, data in files.items():
                 filepath = dir_path / rel_path
                 filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -834,23 +640,17 @@ class KaliSync:
                     if data.get("compressed"):
                         content = decompress_content(content)
                     filepath.write_text(content)
-                except IOError as e:
-                    logger.error(f"Failed to apply {rel_path}: {e}")
+                except IOError:
+                    pass
     
     def _apply_git_config(self, git_config: dict):
-        """Apply git global configuration."""
         for key, value in git_config.items():
             try:
-                subprocess.run(
-                    ["git", "config", "--global", key, value],
-                    capture_output=True,
-                    timeout=30
-                )
+                subprocess.run(["git", "config", "--global", key, value], capture_output=True, timeout=30)
             except subprocess.SubprocessError:
-                logger.warning(f"Failed to set git config: {key}")
+                pass
     
     def _show_sync_summary(self, sync_data: SyncData, action: str):
-        """Display a summary of sync data."""
         table = Table(title=f"[bold]{action} Configuration Summary[/]")
         table.add_column("Category", style="cyan")
         table.add_column("Count", justify="right", style="green")
@@ -866,22 +666,16 @@ class KaliSync:
         console.print(table)
         console.print(f"\n[dim]Timestamp: {sync_data.timestamp}[/]")
         console.print(f"[dim]Hostname: {sync_data.hostname}[/]")
-        console.print(f"[dim]Checksum: {sync_data.checksum}[/]")
     
     def list_stored(self) -> bool:
-        """List what's currently stored in JSONBin."""
         profile = self.profile_manager.get_profile(self.profile_name)
         
         if not profile or not profile.bin_id:
-            console.print(f"[bold red]Error:[/] No saved configuration found for profile '{self.profile_name}'")
+            console.print(f"[yellow]No saved config for profile '{self.profile_name}'[/]")
             return False
         
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
-            task = progress.add_task("Fetching stored configuration...", total=None)
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as progress:
+            task = progress.add_task("Fetching stored config...", total=None)
             data = self.client.get_bin(profile.bin_id)
             progress.update(task, description="[green]Fetch complete!")
         
@@ -891,78 +685,53 @@ class KaliSync:
         
         sync_data = SyncData.from_dict(data)
         
-        # Show tree view of stored data
-        tree = Tree("[bold cyan]Stored Configuration[/]")
+        tree = Tree("[bold cyan]📁 Stored Configuration[/]")
         
-        # Packages
         pkg_branch = tree.add("📦 [bold]Packages[/]")
         apt_pkgs = sync_data.packages.get("apt", [])
         pkg_branch.add(f"APT: {len(apt_pkgs)} packages")
-        if apt_pkgs[:5]:
-            for pkg in apt_pkgs[:5]:
-                pkg_branch.add(f"  • {pkg}")
-            if len(apt_pkgs) > 5:
-                pkg_branch.add(f"  [dim]... and {len(apt_pkgs) - 5} more[/]")
         
-        # Dotfiles
         dot_branch = tree.add("📄 [bold]Dotfiles[/]")
         for dotfile in sync_data.dotfiles.keys():
             dot_branch.add(f"• {dotfile}")
         
-        # Config directories
-        conf_branch = tree.add("📁 [bold]Config Directories[/]")
+        conf_branch = tree.add("⚙️  [bold]Config Directories[/]")
         for config_dir, files in sync_data.config_dirs.items():
             conf_branch.add(f"• {config_dir}/ ({len(files)} files)")
         
-        # Pip packages
         pip_branch = tree.add("🐍 [bold]Pip Packages[/]")
         pip_branch.add(f"{len(sync_data.pip_packages)} packages")
         
-        # Git config
-        git_branch = tree.add("🔧 [bold]Git Config[/]")
-        for key in list(sync_data.git_config.keys())[:5]:
-            git_branch.add(f"• {key}")
-        
         console.print(tree)
-        console.print(f"\n[dim]Last synced: {profile.last_sync}[/]")
-        
+        console.print(f"\n[dim]Last synced: {profile.last_sync or 'Never'}[/]")
         return True
     
     def show_diff(self) -> bool:
-        """Show differences between local and stored configuration."""
         profile = self.profile_manager.get_profile(self.profile_name)
         
         if not profile or not profile.bin_id:
-            console.print(f"[bold red]Error:[/] No saved configuration found for profile '{self.profile_name}'")
+            console.print(f"[yellow]No saved config for profile '{self.profile_name}'[/]")
             return False
         
-        # Get stored data
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
+        with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), console=console) as progress:
             task = progress.add_task("Comparing configurations...", total=None)
             stored_data = self.client.get_bin(profile.bin_id)
             progress.update(task, description="[green]Comparison complete!")
         
         if not stored_data:
-            console.print("[bold red]✗ Failed to fetch stored configuration[/]")
             return False
         
         stored = SyncData.from_dict(stored_data)
         current = self.collect_all_data()
         
-        console.print(Panel("[bold cyan]Configuration Differences[/]", expand=False))
+        console.print(Panel("[bold cyan]📊 Configuration Differences[/]", expand=False))
         
-        # Compare checksums
         if stored.checksum == current.checksum:
-            console.print("[green]✓ Configurations are identical (same checksum)[/]")
+            console.print("[green]✓ Configurations are identical[/]")
             return True
         
         console.print("[yellow]⚠ Configurations differ[/]")
         
-        # Compare packages
         stored_pkgs = set(stored.packages.get("apt", []))
         current_pkgs = set(current.packages.get("apt", []))
         
@@ -976,57 +745,38 @@ class KaliSync:
             for pkg in list(removed_pkgs)[:10]:
                 console.print(f"  [red]- {pkg}[/]")
         
-        # Compare dotfiles
-        stored_dots = set(stored.dotfiles.keys())
-        current_dots = set(current.dotfiles.keys())
-        
-        new_dots = current_dots - stored_dots
-        removed_dots = stored_dots - current_dots
-        
-        if new_dots or removed_dots:
-            console.print("\n[bold]Dotfile Changes:[/]")
-            for dot in new_dots:
-                console.print(f"  [green]+ {dot}[/]")
-            for dot in removed_dots:
-                console.print(f"  [red]- {dot}[/]")
-        
         return True
     
     def rollback(self) -> bool:
-        """Rollback to a previous backup."""
         backups = sorted(BACKUP_DIR.iterdir(), reverse=True) if BACKUP_DIR.exists() else []
         
         if not backups:
-            console.print("[bold red]Error:[/] No backups found")
+            console.print("[yellow]No backups found[/]")
             return False
         
         console.print("[bold cyan]Available Backups:[/]")
         for i, backup in enumerate(backups[:10], 1):
             console.print(f"  {i}. {backup.name}")
         
-        # For simplicity, rollback to most recent
         if not Confirm.ask(f"\nRollback to [cyan]{backups[0].name}[/]?"):
             return False
         
-        backup_path = backups[0]
         home = Path.home()
-        
-        for file in backup_path.iterdir():
+        for file in backups[0].iterdir():
             try:
                 shutil.copy2(file, home / file.name)
                 console.print(f"  [green]✓[/] Restored {file.name}")
             except IOError as e:
-                console.print(f"  [red]✗[/] Failed to restore {file.name}: {e}")
+                console.print(f"  [red]✗[/] Failed: {file.name}")
         
         console.print("\n[bold green]✓ Rollback complete![/]")
         return True
     
     def list_profiles(self):
-        """List all sync profiles."""
         profiles = self.profile_manager.list_profiles()
         
         if not profiles:
-            console.print("[yellow]No profiles found. Create one with --save[/]")
+            console.print("[yellow]No profiles found. Create one by saving.[/]")
             return
         
         table = Table(title="[bold]Sync Profiles[/]")
@@ -1047,145 +797,230 @@ class KaliSync:
 
 
 # ============================================================================
-# Key Management Commands
+# Interactive UI
 # ============================================================================
 
-def encrypt_new_key():
-    """Interactive command to encrypt a new API key."""
-    console.print(Panel("[bold cyan]🔐 API Key Encryption Utility[/]", expand=False))
-    
-    api_key = Prompt.ask("Enter API key to encrypt", password=True)
-    password = Prompt.ask("Enter encryption password", password=True)
-    password_confirm = Prompt.ask("Confirm password", password=True)
-    
-    if password != password_confirm:
-        console.print("[bold red]Error:[/] Passwords don't match!")
-        return
-    
-    encrypted = encrypt_api_key(api_key, password)
-    
-    console.print("\n[bold green]✓ Encrypted API key generated![/]\n")
-    console.print("[yellow]Update the ENCRYPTED_API_KEY variable in this script with:[/]")
-    console.print(f'\nENCRYPTED_API_KEY = "{encrypted}"')
-    console.print("\n[dim]Copy the line above and replace the existing ENCRYPTED_API_KEY value.[/]")
+def show_banner():
+    """Display the application banner."""
+    console.clear()
+    banner = """
+╔═══════════════════════════════════════════════════════════╗
+║                                                           ║
+║   ██╗  ██╗ █████╗ ██╗     ██╗    ███████╗██╗   ██╗███╗   ██╗ ██████╗║
+║   ██║ ██╔╝██╔══██╗██║     ██║    ██╔════╝╚██╗ ██╔╝████╗  ██║██╔════╝║
+║   █████╔╝ ███████║██║     ██║    ███████╗ ╚████╔╝ ██╔██╗ ██║██║     ║
+║   ██╔═██╗ ██╔══██║██║     ██║    ╚════██║  ╚██╔╝  ██║╚██╗██║██║     ║
+║   ██║  ██╗██║  ██║███████╗██║    ███████║   ██║   ██║ ╚████║╚██████╗║
+║   ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚═╝    ╚══════╝   ╚═╝   ╚═╝  ╚═══╝ ╚═════╝║
+║                                                           ║
+║          🔄 Kali Linux Configuration Sync Tool            ║
+║                        v2.0.0                             ║
+╚═══════════════════════════════════════════════════════════╝
+"""
+    console.print(Panel(
+        Align.center(Text("🔄 KALI-SYNC", style="bold cyan") + Text("\n\nKali Linux Configuration Sync Tool", style="dim") + Text("\n\nv2.0.0", style="green")),
+        border_style="cyan",
+        padding=(1, 2)
+    ))
 
 
-def test_decryption():
-    """Test decryption of the stored API key."""
-    console.print(Panel("[bold cyan]🔐 Testing API Key Decryption[/]", expand=False))
+def login_menu() -> Optional[str]:
+    """Display login menu and return API key if successful."""
+    console.print()
+    console.print(Panel("[bold]Welcome! Please choose a login method:[/]", expand=False, border_style="blue"))
+    console.print()
+    console.print("  [cyan]1.[/] 🔐 Owner Login [dim](I know the password)[/]")
+    console.print("  [cyan]2.[/] 🔑 Use My Own API Key [dim](I have a JSONBin.io key)[/]")
+    console.print("  [cyan]3.[/] ❌ Exit")
+    console.print()
     
-    password = Prompt.ask("Enter decryption password", password=True)
+    choice = Prompt.ask("Select option", choices=["1", "2", "3"], default="1")
     
-    try:
-        api_key = decrypt_api_key(password)
-        console.print("\n[bold green]✓ Decryption successful![/]")
-        # Show partial key for verification
-        if len(api_key) > 30:
-            console.print(f"   API Key: {api_key[:15]}...{api_key[-10:]}")
+    if choice == "1":
+        # Owner login with encrypted key
+        console.print()
+        password = Prompt.ask("Enter owner password", password=True)
+        try:
+            api_key = decrypt_api_key(password)
+            console.print("[bold green]✓ Login successful![/]")
+            save_session(api_key, is_owner=True)
+            return api_key
+        except ValueError:
+            console.print("[bold red]✗ Invalid password[/]")
+            Prompt.ask("\nPress Enter to try again")
+            return login_menu()
+    
+    elif choice == "2":
+        # Guest with own API key
+        console.print()
+        console.print("[dim]Get your API key from https://jsonbin.io/[/]")
+        api_key = Prompt.ask("Enter your JSONBin.io API key", password=True)
+        if api_key.strip():
+            console.print("[bold green]✓ API key accepted![/]")
+            save_session(api_key, is_owner=False)
+            return api_key
         else:
-            console.print(f"   API Key: {api_key[:10]}...")
-    except ValueError as e:
-        console.print(f"\n[bold red]✗ {e}[/]")
+            console.print("[bold red]✗ API key cannot be empty[/]")
+            Prompt.ask("\nPress Enter to try again")
+            return login_menu()
+    
+    else:
+        return None
 
 
-# ============================================================================
-# Main Entry Point
-# ============================================================================
+def main_menu(sync: KaliSync) -> bool:
+    """Display main menu. Returns False to exit."""
+    console.print()
+    console.print(Rule("[bold cyan]Main Menu[/]", style="cyan"))
+    console.print()
+    console.print("  [green]1.[/] 💾 Save Configuration [dim](Upload to cloud)[/]")
+    console.print("  [green]2.[/] 📥 Restore Configuration [dim](Download from cloud)[/]")
+    console.print("  [green]3.[/] 📋 List Stored Config [dim](View what's saved)[/]")
+    console.print("  [green]4.[/] 📊 Show Differences [dim](Compare local vs cloud)[/]")
+    console.print("  [green]5.[/] ↩️  Rollback [dim](Restore from backup)[/]")
+    console.print("  [green]6.[/] 👤 Manage Profiles")
+    console.print("  [green]7.[/] ⚙️  Settings")
+    console.print("  [red]8.[/] 🚪 Logout & Exit")
+    console.print()
+    
+    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6", "7", "8"], default="1")
+    
+    if choice == "1":
+        console.print()
+        dry_run = Confirm.ask("Preview only (dry run)?", default=False)
+        sync.save(dry_run=dry_run)
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "2":
+        console.print()
+        dry_run = Confirm.ask("Preview only (dry run)?", default=False)
+        sync.restore(dry_run=dry_run)
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "3":
+        console.print()
+        sync.list_stored()
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "4":
+        console.print()
+        sync.show_diff()
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "5":
+        console.print()
+        sync.rollback()
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "6":
+        profile_menu(sync)
+    
+    elif choice == "7":
+        settings_menu()
+    
+    elif choice == "8":
+        clear_session()
+        console.print("\n[cyan]Goodbye! 👋[/]")
+        return False
+    
+    return True
+
+
+def profile_menu(sync: KaliSync):
+    """Profile management menu."""
+    console.print()
+    console.print(Rule("[bold cyan]Profile Management[/]", style="cyan"))
+    console.print()
+    
+    sync.list_profiles()
+    
+    console.print()
+    console.print("  [cyan]1.[/] Switch Profile")
+    console.print("  [cyan]2.[/] Back to Main Menu")
+    console.print()
+    
+    choice = Prompt.ask("Select option", choices=["1", "2"], default="2")
+    
+    if choice == "1":
+        new_profile = Prompt.ask("Enter profile name", default="default")
+        sync.profile_name = new_profile
+        console.print(f"[green]✓ Switched to profile: {new_profile}[/]")
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+
+
+def settings_menu():
+    """Settings menu."""
+    console.print()
+    console.print(Rule("[bold cyan]Settings[/]", style="cyan"))
+    console.print()
+    console.print("  [cyan]1.[/] View Syncignore Patterns")
+    console.print("  [cyan]2.[/] View Config Locations")
+    console.print("  [cyan]3.[/] Generate New Encrypted Key")
+    console.print("  [cyan]4.[/] Back to Main Menu")
+    console.print()
+    
+    choice = Prompt.ask("Select option", choices=["1", "2", "3", "4"], default="4")
+    
+    if choice == "1":
+        console.print()
+        console.print("[bold]Syncignore Patterns (files that won't sync):[/]")
+        for pattern in SENSITIVE_PATTERNS[:10]:
+            console.print(f"  [dim]• {pattern}[/]")
+        console.print(f"  [dim]... and more[/]")
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "2":
+        console.print()
+        table = Table(title="Configuration Locations")
+        table.add_column("Setting", style="cyan")
+        table.add_column("Path")
+        table.add_row("Config Dir", str(CONFIG_DIR))
+        table.add_row("Backup Dir", str(BACKUP_DIR))
+        table.add_row("Syncignore", str(SYNCIGNORE_FILE))
+        console.print(table)
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+    
+    elif choice == "3":
+        console.print()
+        console.print("[bold]Generate New Encrypted API Key[/]")
+        api_key = Prompt.ask("Enter API key to encrypt", password=True)
+        password = Prompt.ask("Enter encryption password", password=True)
+        password_confirm = Prompt.ask("Confirm password", password=True)
+        
+        if password != password_confirm:
+            console.print("[bold red]Passwords don't match![/]")
+        else:
+            encrypted = encrypt_api_key(api_key, password)
+            console.print("\n[green]✓ Encrypted key generated![/]")
+            console.print(f"\n[yellow]ENCRYPTED_API_KEY = \"{encrypted}\"[/]")
+            console.print("\n[dim]Replace the value in the script file.[/]")
+        Prompt.ask("\n[dim]Press Enter to continue[/]")
+
 
 def main():
     """Main entry point."""
-    parser = argparse.ArgumentParser(
-        description="Kali Linux System Configuration Sync Tool",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  %(prog)s --save                    Save current config to JSONBin
-  %(prog)s --restore                 Restore config from JSONBin
-  %(prog)s --save --profile work     Save to 'work' profile
-  %(prog)s --dry-run --save          Preview what would be saved
-  %(prog)s --list                    List stored configuration
-  %(prog)s --diff                    Show differences from stored config
-  %(prog)s --rollback                Rollback to previous backup
-  %(prog)s --profiles                List all sync profiles
-  %(prog)s --encrypt-key             Encrypt a new API key
-  %(prog)s --test-key                Test decryption of stored key
-
-Authentication:
-  The API key is stored encrypted in this script.
-  You will be prompted for the decryption password on each run.
-  Alternatively, set JSONBIN_API_KEY environment variable to skip decryption.
-        """
-    )
-    
-    # Mode arguments (mutually exclusive)
-    mode_group = parser.add_mutually_exclusive_group(required=True)
-    mode_group.add_argument("--save", action="store_true", help="Save current config to JSONBin")
-    mode_group.add_argument("--restore", action="store_true", help="Restore config from JSONBin")
-    mode_group.add_argument("--list", action="store_true", help="List stored configuration")
-    mode_group.add_argument("--diff", action="store_true", help="Show differences from stored config")
-    mode_group.add_argument("--rollback", action="store_true", help="Rollback to previous backup")
-    mode_group.add_argument("--profiles", action="store_true", help="List all sync profiles")
-    mode_group.add_argument("--encrypt-key", action="store_true", help="Encrypt a new API key")
-    mode_group.add_argument("--test-key", action="store_true", help="Test decryption of stored key")
-    
-    # Optional arguments
-    parser.add_argument("--dry-run", action="store_true", help="Preview changes without applying")
-    parser.add_argument("--profile", type=str, default="default", help="Profile name (default: 'default')")
-    parser.add_argument("--password", "-p", type=str, help="Decryption password (for non-interactive use)")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose logging")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    
-    args = parser.parse_args()
-    
-    # Set logging level
-    if args.verbose:
-        logger.setLevel(logging.DEBUG)
-    
-    # Show banner
-    console.print(Panel.fit(
-        f"[bold cyan]🔄 Kali-Sync v{VERSION}[/]\n[dim]System Configuration Sync Tool[/]",
-        border_style="cyan"
-    ))
-    
-    # Handle key management commands (don't need full init)
-    if args.encrypt_key:
-        encrypt_new_key()
-        return
-    
-    if args.test_key:
-        test_decryption()
-        return
-    
-    # Handle profiles command separately (doesn't need API key)
-    if args.profiles:
-        pm = ProfileManager()
-        sync = KaliSync.__new__(KaliSync)
-        sync.profile_manager = pm
-        sync.list_profiles()
-        return
-    
     try:
-        sync = KaliSync(profile=args.profile, password=args.password)
+        show_banner()
         
-        if args.save:
-            sync.save(dry_run=args.dry_run)
-        elif args.restore:
-            sync.restore(dry_run=args.dry_run)
-        elif args.list:
-            sync.list_stored()
-        elif args.diff:
-            sync.show_diff()
-        elif args.rollback:
-            sync.rollback()
-            
+        # Login
+        api_key = login_menu()
+        if not api_key:
+            console.print("\n[dim]Exiting...[/]")
+            return
+        
+        # Create sync manager
+        sync = KaliSync(api_key=api_key, profile="default")
+        
+        # Main loop
+        while True:
+            show_banner()
+            console.print(f"[dim]Profile: {sync.profile_name}[/]")
+            if not main_menu(sync):
+                break
+    
     except KeyboardInterrupt:
-        console.print("\n[yellow]Operation cancelled by user[/]")
-        sys.exit(1)
-    except Exception as e:
-        console.print(f"[bold red]Error:[/] {e}")
-        if args.verbose:
-            console.print_exception()
-        sys.exit(1)
+        console.print("\n\n[yellow]Interrupted. Goodbye! 👋[/]")
+        clear_session()
 
 
 if __name__ == "__main__":
